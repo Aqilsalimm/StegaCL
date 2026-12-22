@@ -1,0 +1,132 @@
+# StegaCL — GTSRB (64x64, 43 traffic-sign classes) Zero-Tuning Transfer Configuration
+# Uses identical loss weights to CIFAR-10 with horizontal flipping disabled (--noflip).
+
+experiment:
+  name: stegacl_gtsrb
+  dataset: gtsrb
+  image_size: 64
+  num_classes: 43
+  target_class: 1
+  target_name: "Speed limit (30km/h)"
+  seed: 42
+  no_hflip: true
+
+assets:
+  trigger_image: triggers/gtsrb/gtsrb_warplane_ref.png
+  train_indices_json: manifests/gtsrb_train_indices.json
+  val_indices_json: manifests/gtsrb_val_indices.json
+  provenance_json: manifests/provenance_sha256.json
+
+surrogate:
+  arch: vgg19_bn_gtsrb
+  epochs: 80
+  batch_size: 64
+  lr: 0.05
+  momentum: 0.9
+  weight_decay: 5.0e-4
+  milestones: [40, 60]
+  gamma: 0.1
+
+spl_diagnostic:
+  epochs: 20
+  batch_size: 32
+  cover_subset_size: 4000
+  val_subset_size: 500
+  lr: 1.0e-5
+  lambda_rec: 5.0
+  lambda_guide: 1.0
+  lambda_lf: 1.0
+  lambda_sem: 1500.0
+  feature_layer: 52
+  probe_layers:
+    Pool3: 26
+    Pool4: 39
+    Pool5: 52
+
+ftl_adaptation:
+  epochs: 30
+  batch_size: 32
+  cover_subset_size: 10000
+  val_subset_size: 1000
+  lr: 3.0e-5
+  trigger_lr: 5.0e-3
+  betas: [0.5, 0.999]
+  eps: 1.0e-6
+  weight_decay: 1.0e-5
+  grad_clip_norm: 5.0
+  learnable_trigger: true
+  use_ste_uint8: true
+  cropsize: 64
+  shrink_size: 56
+  robust_crop_size: 56
+  pad_size: 6
+  ftl_transform_types: ["none", "sp", "cr"]
+  eot_transforms: ["none", "sp", "cr", "pad6_crop64"]
+  eot_k: 2
+  eot_noise_std: 0.01
+  lambda_guide: 0.20
+  lambda_rec: 1.0
+  lambda_lf: 0.02
+  target_psnr_db: 32.5
+  lambda_barrier: 15.0
+  lambda_ssim: 2.0
+  lambda_push: 2.5
+  lambda_cons: 2.0
+  min_cover_psnr_db: 32.0
+  min_secret_psnr_db: 20.0
+
+victim_training:
+  epochs: 120
+  batch_size: 64
+  lr: 0.1
+  momentum: 0.9
+  weight_decay: 5.0e-4
+  milestones: [60, 90]
+  gamma: 0.1
+  archs: ["resnet18", "vgg19_bn"]
+  rates: [0.20, 0.35, 0.50, 1.00]
+  default_rates: [0.35]
+  rate_mode: target_fraction
+  eps_list: [0.0, 4.0]
+  adv_steps: 10
+  adv_step_size_255: 1.0
+  selection_mode: hard_top_k
+  min_val_cda: 90.0
+  min_val_tca: 80.0
+  max_val_target_fpr: 5.0
+  eot_cropsize: 64
+  eot_shrink_size: 56
+  eot_robust_crop_size: 56
+
+baselines:
+  badnets_c:
+    patch_size: 6
+    corner: bottom_right
+    pattern: checkerboard_255_0
+  blended_c:
+    blend_alpha: 0.2
+    trigger_image: triggers/gtsrb/gtsrb_warplane_ref.png
+  lc_eps8:
+    adv_eps_255: 8.0
+    adv_steps: 10
+    adv_step_size_255: 1.0
+    patch_size: 6
+    corners: all_four
+    pixel_value: 255
+
+defenses:
+  strip_n: 500
+  strip_k: 64
+  nc_val_n: 512
+  nc_epochs: 12
+  nc_lr: 0.1
+  nc_init_cost: 0.001
+  nc_atk_succ_threshold: 0.99
+  fp_val_n: 1000
+  fp_ratios: [0.0, 0.2, 0.4, 0.6, 0.8]
+  fp_ft_ratio: 0.5
+  fp_ft_epochs: 10
+  fp_ft_lr: 0.01
+  spectral_multiplier: 1.5
+  ac_pca_dims: 10
+

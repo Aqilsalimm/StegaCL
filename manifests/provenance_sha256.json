@@ -1,0 +1,15 @@
+{
+  "triggers": {
+    "triggers/cifar10/airplane_best1.png": "0e78c0d4cbb401ecf8305cee19b126b598bebd8c61f891037502898dd0c482dc",
+    "triggers/gtsrb/gtsrb_warplane_ref.png": "a3cfdbff993e84fca7c71c8d877624e0fb3478f280167022ea0ad997326fca3b"
+  },
+  "cifar10_splits": {
+    "manifests/cifar10_train_indices.json": "dbd3d9c7ccd83c5f26bbbb036e8dde4a82ed069f25455e62f3bdb0542ea68bb4",
+    "manifests/cifar10_val_indices.json": "aac0e6933568808344d23a0c6bbc22f88aa2fa1ecc9da91dde9940784bb9ec4e",
+    "manifests/cifar10_test_indices.json": "a0af76a31c3049f26ac9c2d3f75ba1d35d87926a556ab361cbb6023849570f65"
+  },
+  "sdriba_init_reference_sha256": {
+    "sdriba_ftl_cifar10.pt": "6501cc50e1113c61ae3648f8d9064d7d7bdca2005677ce759564abb894227125",
+    "sdriba_ftl_imagenet.pt": "af4c303a65d0aae5d90b372b1c38a954cdc5fe360b585fb9d235ace23ed1e4b6"
+  }
+}
