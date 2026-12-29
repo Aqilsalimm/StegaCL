@@ -3,18 +3,21 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
+import random
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+import torch.optim as optim
 from PIL import Image
 from torchvision import transforms
 
 from .hinet import load_hinet_checkpoint
-from .utils import save_json, sha256_file
+from .models import NonInvStegoUNet
+from .utils import save_json, set_seed, sha256_file
 
 
 @dataclass
@@ -25,11 +28,15 @@ class AttackBundle:
     net: Optional[nn.Module] = None
     dwt: Optional[nn.Module] = None
     iwt: Optional[nn.Module] = None
+    noninv_net: Optional[nn.Module] = None
     trigger_tensor: Optional[torch.Tensor] = None  # [3, H, W] in [0, 1]
     trigger_u8: Optional[np.ndarray] = None        # [H, W, 3] uint8
     blend_alpha: float = 0.2
     patch_size: int = 3
     pixel_value: int = 255
+    linf_eps_255: Optional[float] = None
+    additive_delta_01: Optional[np.ndarray] = None  # [H, W, 3] float32 in [-eps, +eps]
+    test_mult: float = 1.0
     checkpoint_path: Optional[str] = None
     checkpoint_sha256: Optional[str] = None
 
@@ -162,6 +169,89 @@ def harden_target_covers_pgd(
     return np.concatenate(chunks, axis=0)
 
 
+def optimize_narcissus_trigger(
+    surrogate: nn.Module,
+    target_imgs_u8: np.ndarray,
+    target_class: int = 0,
+    eps_255: float = 16.0,
+    steps: int = 200,
+    lr: float = 0.01,
+    batch_size: int = 64,
+    no_hflip: bool = False,
+    device: Optional[torch.device] = None,
+    seed: int = 42,
+) -> np.ndarray:
+    """Clean-label Narcissus-style (Zeng et al., ACM CCS 2023) universal additive trigger."""
+    set_seed(seed)
+    dev = device or next(surrogate.parameters()).device
+    h, w = int(target_imgs_u8.shape[1]), int(target_imgs_u8.shape[2])
+    pad = 6 if h == 64 else 4
+    eps = float(eps_255) / 255.0
+    delta = torch.zeros((1, 3, h, w), device=dev, requires_grad=True)
+    opt = optim.Adam([delta], lr=float(lr))
+    rng = np.random.default_rng(seed)
+    py_rng = random.Random(seed)
+    surrogate.eval()
+
+    for _ in range(int(steps)):
+        idx = rng.integers(0, len(target_imgs_u8), size=min(int(batch_size), len(target_imgs_u8)))
+        x = torch.from_numpy(target_imgs_u8[idx].astype(np.float32) / 255.0).permute(0, 3, 1, 2).to(dev)
+        xp = (x + delta).clamp(0.0, 1.0)
+        xp_pad = F.pad(xp, [pad] * 4, mode="reflect")
+        i0, j0 = py_rng.randint(0, 2 * pad), py_rng.randint(0, 2 * pad)
+        xt = xp_pad[:, :, i0:i0 + h, j0:j0 + w]
+        if (not no_hflip) and (py_rng.random() < 0.5):
+            xt = torch.flip(xt, dims=[3])
+        y = torch.full((xt.size(0),), int(target_class), dtype=torch.long, device=dev)
+        feats, logits = surrogate.forward_features_and_logits(xt)
+        with torch.no_grad():
+            cf, _ = surrogate.forward_features_and_logits(x)
+            centroid = cf[0].mean(dim=0, keepdim=True)
+        loss = F.cross_entropy(logits, y) + 0.1 * F.mse_loss(feats[0], centroid.expand_as(feats[0]))
+        opt.zero_grad()
+        loss.backward()
+        opt.step()
+        with torch.no_grad():
+            delta.clamp_(-eps, eps)
+
+    return delta.detach().squeeze(0).permute(1, 2, 0).cpu().numpy().astype(np.float32)
+
+
+def audit_eq15_manifest(manifest_or_df: Union[str, Path, pd.DataFrame]) -> Dict[str, Any]:
+    """Summarize Eq. (15) surrogate loss and margin separation between poisoned and reserve target samples."""
+    df = pd.read_csv(manifest_or_df) if isinstance(manifest_or_df, (str, Path)) else manifest_or_df.copy()
+    if "true_label" in df.columns and "is_poisoned" in df.columns:
+        tgt_vals = df.loc[df["is_poisoned"].astype(bool), "true_label"].unique()
+        if len(tgt_vals) > 0:
+            df = df[df["true_label"] == tgt_vals[0]].copy()
+    p_df = df[df["is_poisoned"].astype(bool)]
+    r_df = df[~df["is_poisoned"].astype(bool)]
+    p_ls = p_df["surrogate_loss"].astype(float).to_numpy()
+    r_ls = r_df["surrogate_loss"].astype(float).to_numpy()
+    p_mg = p_df["surrogate_margin"].astype(float).to_numpy()
+    r_mg = r_df["surrogate_margin"].astype(float).to_numpy()
+    return {
+        "n_target_total": int(len(df)),
+        "poison_count": int(len(p_df)),
+        "reserve_count": int(len(r_df)),
+        "poison_loss_mean": round(float(np.mean(p_ls)), 6) if len(p_ls) else 0.0,
+        "poison_loss_median": round(float(np.median(p_ls)), 6) if len(p_ls) else 0.0,
+        "poison_loss_max": round(float(np.max(p_ls)), 6) if len(p_ls) else 0.0,
+        "poison_gt_0p01": int(np.sum(p_ls > 0.01)) if len(p_ls) else 0,
+        "reserve_loss_mean": round(float(np.mean(r_ls)), 6) if len(r_ls) else 0.0,
+        "reserve_loss_median": round(float(np.median(r_ls)), 6) if len(r_ls) else 0.0,
+        "poison_margin_mean": round(float(np.mean(p_mg)), 4) if len(p_mg) else 0.0,
+        "reserve_margin_mean": round(float(np.mean(r_mg)), 4) if len(r_mg) else 0.0,
+    }
+
+
+def apply_additive_trigger(imgs_u8: np.ndarray, delta_01: np.ndarray, mult: float = 1.0) -> np.ndarray:
+    if len(imgs_u8) == 0:
+        return imgs_u8.copy()
+    x = imgs_u8.astype(np.float32) / 255.0 + float(mult) * delta_01.astype(np.float32)[None, :, :, :]
+    return np.clip(np.round(x * 255.0), 0, 255).astype(np.uint8)
+
+
 def build_attack_bundle(
     method: str,
     image_size: int,
@@ -169,12 +259,23 @@ def build_attack_bundle(
     ftl_ckpt_path: Optional[str | Path] = None,
     trigger_path: Optional[str | Path] = None,
     baseline_cfg: Optional[Dict[str, Any]] = None,
+    additive_delta_01: Optional[np.ndarray] = None,
+    additive_delta_path: Optional[str | Path] = None,
+    test_mult: float = 1.0,
+    linf_eps_255: Optional[float] = None,
 ) -> AttackBundle:
     m = method.strip().lower()
     bc = baseline_cfg or {}
-    if m in ("stegacl", "ours_inn_ftl", "sdriba_vanilla_ftl"):
+    if m == "clean_0pct":
+        return AttackBundle(method=m, device=device, image_size=image_size)
+    if m in ("stegacl", "ours_inn_ftl", "sdriba_vanilla_ftl", "vanilla_sdriba"):
         net, dwt, iwt, ckpt_trig, info = load_hinet_checkpoint(ftl_ckpt_path, device=device)
         net.eval()
+        stored_linf = linf_eps_255
+        if ftl_ckpt_path is not None and stored_linf is None:
+            raw_obj = torch.load(str(ftl_ckpt_path), map_location="cpu", weights_only=False)
+            if isinstance(raw_obj, dict) and raw_obj.get("linf_eps_255") is not None:
+                stored_linf = float(raw_obj["linf_eps_255"])
         if ckpt_trig is not None:
             trig_t = ckpt_trig
             if trig_t.shape[-1] != image_size or trig_t.shape[-2] != image_size:
@@ -194,8 +295,57 @@ def build_attack_bundle(
             iwt=iwt,
             trigger_tensor=trig_t.detach(),
             trigger_u8=trig_u8,
+            linf_eps_255=stored_linf,
             checkpoint_path=info["path"],
             checkpoint_sha256=info["sha256"],
+        )
+    if m in ("cssba_noninv", "noninv_unet"):
+        if ftl_ckpt_path is None:
+            raise ValueError(f"ftl_ckpt_path required for {m}.")
+        raw = torch.load(str(ftl_ckpt_path), map_location=device, weights_only=False)
+        base = int(bc.get("unet_base", 70))
+        unet = NonInvStegoUNet(in_ch=6, base=base).to(device)
+        sd = raw["state_dict"] if isinstance(raw, dict) and "state_dict" in raw else raw
+        unet.load_state_dict(sd, strict=True)
+        unet.eval()
+        if isinstance(raw, dict) and raw.get("trigger_tensor") is not None:
+            trig_t = raw["trigger_tensor"].to(device)
+            if trig_t.dim() == 4:
+                trig_t = trig_t.squeeze(0)
+            if trig_t.shape[-1] != image_size or trig_t.shape[-2] != image_size:
+                trig_t = F.interpolate(trig_t.unsqueeze(0), size=(image_size, image_size), mode="bilinear", align_corners=False).squeeze(0)
+            trig_u8 = (trig_t.clamp(0.0, 1.0).permute(1, 2, 0).cpu().numpy() * 255.0).round().clip(0, 255).astype(np.uint8)
+        else:
+            if trigger_path is None:
+                raise ValueError(f"trigger_path required for {m}.")
+            trig_u8 = load_trigger_u8(trigger_path, image_size=image_size)
+            trig_t = transforms.ToTensor()(Image.fromarray(trig_u8)).to(device)
+        return AttackBundle(
+            method=m,
+            device=device,
+            image_size=image_size,
+            noninv_net=unet,
+            trigger_tensor=trig_t.detach(),
+            trigger_u8=trig_u8,
+            checkpoint_path=str(ftl_ckpt_path),
+            checkpoint_sha256=sha256_file(ftl_ckpt_path),
+        )
+    if m == "narcissus":
+        delta = additive_delta_01
+        ckpt_p = str(additive_delta_path) if additive_delta_path is not None else None
+        ckpt_sha = sha256_file(additive_delta_path) if additive_delta_path is not None else None
+        if delta is None:
+            if additive_delta_path is None:
+                raise ValueError("narcissus requires additive_delta_01 or additive_delta_path.")
+            delta = np.load(str(additive_delta_path)).astype(np.float32)
+        return AttackBundle(
+            method=m,
+            device=device,
+            image_size=image_size,
+            additive_delta_01=delta.astype(np.float32),
+            test_mult=float(test_mult),
+            checkpoint_path=ckpt_p,
+            checkpoint_sha256=ckpt_sha,
         )
     if m == "badnets_c":
         return AttackBundle(method=m, device=device, image_size=image_size, patch_size=int(bc.get("patch_size", 3)))
@@ -213,7 +363,7 @@ def build_attack_bundle(
             checkpoint_path=str(tp),
             checkpoint_sha256=sha256_file(tp),
         )
-    if m == "lc_eps8":
+    if m in ("lc_eps8", "lc_eps4"):
         return AttackBundle(
             method=m,
             device=device,
@@ -224,6 +374,28 @@ def build_attack_bundle(
     raise ValueError(f"Unsupported attack method: {method}")
 
 
+def embed_noninv_u8_batch(
+    imgs_u8: np.ndarray,
+    net: nn.Module,
+    secret_t: torch.Tensor,
+    device: torch.device,
+    batch_size: int = 128,
+) -> np.ndarray:
+    net.eval()
+    chunks: List[np.ndarray] = []
+    if secret_t.dim() == 4:
+        secret_t = secret_t.squeeze(0)
+    with torch.no_grad():
+        for s in range(0, len(imgs_u8), batch_size):
+            arr = imgs_u8[s:s + batch_size].astype(np.float32) / 255.0
+            cov = torch.from_numpy(arr).permute(0, 3, 1, 2).to(device)
+            sec = secret_t.unsqueeze(0).repeat(cov.size(0), 1, 1, 1).to(device)
+            steg = net(cov, sec).clamp(0.0, 1.0)
+            chunks.append((steg.permute(0, 2, 3, 1).cpu().numpy() * 255.0).round().clip(0, 255).astype(np.uint8))
+    h, w = int(secret_t.shape[-2]), int(secret_t.shape[-1])
+    return np.concatenate(chunks, axis=0) if chunks else np.empty((0, h, w, 3), dtype=np.uint8)
+
+
 def embed_inn_u8_batch(
     imgs_u8: np.ndarray,
     net: nn.Module,
@@ -232,6 +404,7 @@ def embed_inn_u8_batch(
     secret_t: torch.Tensor,
     device: torch.device,
     batch_size: int = 128,
+    linf_eps_255: Optional[float] = None,
 ) -> np.ndarray:
     net.eval()
     to_t = transforms.ToTensor()
@@ -243,6 +416,9 @@ def embed_inn_u8_batch(
             sec = secret_t.unsqueeze(0).repeat(cov.size(0), 1, 1, 1)
             out = net(torch.cat([dwt(cov), dwt(sec)], dim=1))
             steg = iwt(out.narrow(1, 0, 12)).clamp(0.0, 1.0)
+            if linf_eps_255 is not None:
+                eps = float(linf_eps_255) / 255.0
+                steg = (cov + (steg - cov).clamp(-eps, eps)).clamp(0.0, 1.0)
             chunks.append((steg.permute(0, 2, 3, 1).cpu().numpy() * 255.0).round().clip(0, 255).astype(np.uint8))
     h, w = int(secret_t.shape[-2]), int(secret_t.shape[-1])
     return np.concatenate(chunks, axis=0) if chunks else np.empty((0, h, w, 3), dtype=np.uint8)
@@ -253,6 +429,7 @@ def recover_trigger_u8_batch(
     bundle: AttackBundle,
     batch_size: int = 128,
     seed: int = 12345,
+    linf_eps_255: Optional[float] = None,
 ) -> np.ndarray:
     """Inverse HiNet branch secret trigger recovery."""
     assert bundle.net is not None and bundle.dwt is not None and bundle.iwt is not None
@@ -260,10 +437,13 @@ def recover_trigger_u8_batch(
     to_t = transforms.ToTensor()
     gen = torch.Generator(device="cpu").manual_seed(seed)
     chunks: List[np.ndarray] = []
+    use_linf = linf_eps_255 if linf_eps_255 is not None else bundle.linf_eps_255
     with torch.no_grad():
         for s in range(0, len(poisoned_u8), batch_size):
             arr = poisoned_u8[s:s + batch_size]
             st_t = torch.stack([to_t(Image.fromarray(x)) for x in arr]).to(bundle.device)
+            if use_linf is not None:
+                st_t = st_t.clamp(0.0, 1.0)
             st_dwt = bundle.dwt(st_t)
             z = torch.randn(st_dwt.shape, generator=gen, dtype=st_dwt.dtype).to(bundle.device)
             rev = bundle.net(torch.cat([st_dwt, z], dim=1), rev=True)
@@ -273,12 +453,21 @@ def recover_trigger_u8_batch(
     return np.concatenate(chunks, axis=0) if chunks else np.empty((0, sz, sz, 3), dtype=np.uint8)
 
 
-def apply_trigger_only(imgs_u8: np.ndarray, bundle: AttackBundle, batch_size: int = 128) -> np.ndarray:
-    if len(imgs_u8) == 0:
+def apply_trigger_only(imgs_u8: np.ndarray, bundle: AttackBundle, batch_size: int = 128, mult: float = 1.0) -> np.ndarray:
+    if len(imgs_u8) == 0 or bundle.method == "clean_0pct":
         return imgs_u8.copy()
-    if bundle.method in ("stegacl", "ours_inn_ftl", "sdriba_vanilla_ftl"):
+    if bundle.method in ("stegacl", "ours_inn_ftl", "sdriba_vanilla_ftl", "vanilla_sdriba"):
         assert bundle.net is not None and bundle.dwt is not None and bundle.iwt is not None and bundle.trigger_tensor is not None
-        return embed_inn_u8_batch(imgs_u8, bundle.net, bundle.dwt, bundle.iwt, bundle.trigger_tensor, bundle.device, batch_size=batch_size)
+        return embed_inn_u8_batch(
+            imgs_u8, bundle.net, bundle.dwt, bundle.iwt, bundle.trigger_tensor,
+            bundle.device, batch_size=batch_size, linf_eps_255=bundle.linf_eps_255,
+        )
+    if bundle.method in ("cssba_noninv", "noninv_unet"):
+        assert bundle.noninv_net is not None and bundle.trigger_tensor is not None
+        return embed_noninv_u8_batch(imgs_u8, bundle.noninv_net, bundle.trigger_tensor, bundle.device, batch_size=batch_size)
+    if bundle.method == "narcissus":
+        assert bundle.additive_delta_01 is not None
+        return apply_additive_trigger(imgs_u8, bundle.additive_delta_01, mult=mult)
     if bundle.method == "badnets_c":
         out = imgs_u8.copy()
         h, w = out.shape[1], out.shape[2]
@@ -295,7 +484,7 @@ def apply_trigger_only(imgs_u8: np.ndarray, bundle: AttackBundle, batch_size: in
         a = bundle.blend_alpha
         blended = (1.0 - a) * imgs_u8.astype(np.float32) + a * bundle.trigger_u8.astype(np.float32)[None, :, :, :]
         return np.clip(np.round(blended), 0, 255).astype(np.uint8)
-    if bundle.method == "lc_eps8":
+    if bundle.method in ("lc_eps8", "lc_eps4"):
         out = imgs_u8.copy()
         h, w = out.shape[1], out.shape[2]
         p, v = bundle.patch_size, np.uint8(bundle.pixel_value)
@@ -327,12 +516,13 @@ def apply_train_poison(
         )
     else:
         hard = clean_subset_u8.copy()
-    pois = apply_trigger_only(hard, bundle, batch_size=batch_size)
-    trig_only = pois if adv_eps_255 <= 0.0 else apply_trigger_only(clean_subset_u8, bundle, batch_size=batch_size)
+    pois = apply_trigger_only(hard, bundle, batch_size=batch_size, mult=1.0)
+    trig_only = pois if adv_eps_255 <= 0.0 else apply_trigger_only(clean_subset_u8, bundle, batch_size=batch_size, mult=1.0)
     return pois, trig_only
 
 
-def apply_test_trigger(nontarget_u8: np.ndarray, bundle: AttackBundle, batch_size: int = 128) -> np.ndarray:
+def apply_test_trigger(nontarget_u8: np.ndarray, bundle: AttackBundle, batch_size: int = 128, mult: Optional[float] = None) -> np.ndarray:
     """Inference-time trigger ONLY (never applies PGD hardening at test time)."""
-    return apply_trigger_only(nontarget_u8, bundle, batch_size=batch_size)
+    use_m = bundle.test_mult if mult is None else float(mult)
+    return apply_trigger_only(nontarget_u8, bundle, batch_size=batch_size, mult=use_m)
 

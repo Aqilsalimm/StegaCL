@@ -1,6 +1,7 @@
 """StegaCL loss functions: FTL transforms, STE quantization, EoT, learnable trigger, SPL, and feature-space push."""
 from __future__ import annotations
 
+import math
 import random
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -23,6 +24,96 @@ def ste_quantize_uint8(x01: torch.Tensor) -> torch.Tensor:
     xc = ste_clamp01(x01)
     xq = torch.round(xc * 255.0) / 255.0
     return xc + (xq - xc).detach()
+
+
+def ste_linf_project(stego: torch.Tensor, cover: torch.Tensor, eps_255: float = 16.0) -> torch.Tensor:
+    """Hard Linf projection around cover within [-eps_255/255, +eps_255/255] with STE gradient."""
+    eps = float(eps_255) / 255.0
+    delta = stego - cover
+    delta_c = delta.clamp(-eps, eps)
+    return ste_clamp01(cover + delta + (delta_c - delta).detach())
+
+
+_JPEG_LUMA_Q = np.array([
+    [16, 11, 10, 16, 24, 40, 51, 61],
+    [12, 12, 14, 19, 26, 58, 60, 55],
+    [14, 13, 16, 24, 40, 57, 69, 56],
+    [14, 17, 22, 29, 51, 87, 80, 62],
+    [18, 22, 37, 56, 68, 109, 103, 77],
+    [24, 35, 55, 64, 81, 104, 113, 92],
+    [49, 64, 78, 87, 103, 121, 120, 101],
+    [72, 92, 95, 98, 112, 100, 103, 99],
+], dtype=np.float32)
+
+_JPEG_CHROMA_Q = np.array([
+    [17, 18, 24, 47, 99, 99, 99, 99],
+    [18, 21, 26, 66, 99, 99, 99, 99],
+    [24, 26, 56, 99, 99, 99, 99, 99],
+    [47, 66, 99, 99, 99, 99, 99, 99],
+    [99, 99, 99, 99, 99, 99, 99, 99],
+    [99, 99, 99, 99, 99, 99, 99, 99],
+    [99, 99, 99, 99, 99, 99, 99, 99],
+    [99, 99, 99, 99, 99, 99, 99, 99],
+], dtype=np.float32)
+
+
+def _dct_matrix(n: int = 8) -> torch.Tensor:
+    m = np.zeros((n, n), dtype=np.float32)
+    for k in range(n):
+        alpha = math.sqrt(1.0 / n) if k == 0 else math.sqrt(2.0 / n)
+        for i in range(n):
+            m[k, i] = alpha * math.cos(math.pi * (2 * i + 1) * k / (2 * n))
+    return torch.from_numpy(m)
+
+
+class DiffJPEGProxy(nn.Module):
+    """Differentiable 8x8 block DCT JPEG proxy with STE rounding (supports 32x32, 64x64, etc.)."""
+
+    def __init__(self):
+        super().__init__()
+        self.register_buffer("dct_mat", _dct_matrix(8))
+        self.register_buffer("q_y", torch.from_numpy(_JPEG_LUMA_Q))
+        self.register_buffer("q_c", torch.from_numpy(_JPEG_CHROMA_Q))
+
+    @staticmethod
+    def _quality_factor(q: int) -> float:
+        q = int(max(1, min(100, q)))
+        return 5000.0 / q if q < 50 else 200.0 - 2.0 * q
+
+    def forward(self, img_01: torch.Tensor, quality: int = 75) -> torch.Tensor:
+        b, _, h, w = img_01.shape
+        pad_h = (8 - h % 8) % 8
+        pad_w = (8 - w % 8) % 8
+        x = img_01 * 255.0
+        if pad_h or pad_w:
+            x = F.pad(x, (0, pad_w, 0, pad_h), mode="replicate")
+        hp, wp = x.shape[-2:]
+        r, g, bl = x[:, 0], x[:, 1], x[:, 2]
+        y = 0.299 * r + 0.587 * g + 0.114 * bl - 128.0
+        cb = -0.168736 * r - 0.331264 * g + 0.5 * bl
+        cr = 0.5 * r - 0.418688 * g - 0.081312 * bl
+        ycc = torch.stack([y, cb, cr], dim=1)
+
+        scale = self._quality_factor(quality) / 100.0
+        q_y = torch.clamp(torch.round(self.q_y.to(device=img_01.device) * scale), min=1.0, max=255.0)
+        q_c = torch.clamp(torch.round(self.q_c.to(device=img_01.device) * scale), min=1.0, max=255.0)
+        qtables = torch.stack([q_y, q_c, q_c], dim=0).view(1, 3, 1, 1, 8, 8)
+
+        blocks = ycc.reshape(b, 3, hp // 8, 8, wp // 8, 8).permute(0, 1, 2, 4, 3, 5)
+        D = self.dct_mat.to(dtype=img_01.dtype, device=img_01.device)
+        coeff = torch.matmul(torch.matmul(D, blocks), D.t())
+        scaled = coeff / qtables
+        quant = scaled + (torch.round(scaled) - scaled).detach()
+        dequant = quant * qtables
+        rec_blocks = torch.matmul(torch.matmul(D.t(), dequant), D)
+        rec_ycc = rec_blocks.permute(0, 1, 2, 4, 3, 5).reshape(b, 3, hp, wp)
+
+        yy, cbb, crr = rec_ycc[:, 0] + 128.0, rec_ycc[:, 1], rec_ycc[:, 2]
+        rr = yy + 1.402 * crr
+        gg = yy - 0.344136 * cbb - 0.714136 * crr
+        bb = yy + 1.772 * cbb
+        rgb = torch.stack([rr, gg, bb], dim=1)[:, :, :h, :w] / 255.0
+        return (rgb + (rgb.clamp(0.0, 1.0) - rgb).detach()).clamp(0.0, 1.0)
 
 
 def sample_ftl_transform(
@@ -106,6 +197,9 @@ class ClassifierEoTTransform(nn.Module):
         robust_crop_size: int = 28,
         pad_size: int = 4,
         noise_std: float = 0.01,
+        jpeg_proxy: Optional[DiffJPEGProxy] = None,
+        jpeg_prob: float = 0.0,
+        jpeg_qualities: Sequence[int] = (50, 75, 90),
     ):
         super().__init__()
         self.transform_types = list(transform_types)
@@ -114,6 +208,9 @@ class ClassifierEoTTransform(nn.Module):
         self.robust_crop_size = int(robust_crop_size)
         self.pad_size = int(pad_size)
         self.noise_std = float(noise_std)
+        self.jpeg_proxy = jpeg_proxy
+        self.jpeg_prob = float(jpeg_prob)
+        self.jpeg_qualities = tuple(int(q) for q in jpeg_qualities)
 
     def _apply_one(self, img: torch.Tensor, t_name: str, params: Dict[str, Any]) -> torch.Tensor:
         if t_name == "none":
@@ -152,6 +249,9 @@ class ClassifierEoTTransform(nn.Module):
         t_name, params = self.sample_spec(rng)
         p_t = self._apply_one(steg01, t_name, params)
         c_t = self._apply_one(cover01, t_name, params)
+        if self.jpeg_proxy is not None and self.jpeg_prob > 0.0 and rng.random() < self.jpeg_prob:
+            q = self.jpeg_qualities[rng.randint(0, len(self.jpeg_qualities) - 1)]
+            p_t = self.jpeg_proxy(p_t, quality=q)
         if add_noise and self.noise_std > 0.0:
             p_t = (p_t + torch.randn_like(p_t) * self.noise_std).clamp(0.0, 1.0)
         return p_t, c_t, t_name
@@ -239,6 +339,10 @@ class StegaCLAdaptationLoss(nn.Module):
         shrink_size: int = 28,
         robust_crop_size: int = 28,
         pad_size: int = 4,
+        jpeg_proxy: Optional[DiffJPEGProxy] = None,
+        jpeg_prob: float = 0.0,
+        jpeg_qualities: Sequence[int] = (50, 75, 90),
+        lambda_lpips: float = 0.0,
     ):
         super().__init__()
         self.surrogate = surrogate
@@ -251,6 +355,8 @@ class StegaCLAdaptationLoss(nn.Module):
         self.lambda_ssim = float(lambda_ssim)
         self.lambda_push = float(lambda_push)
         self.lambda_cons = float(lambda_cons)
+        self.lambda_lpips = float(lambda_lpips)
+        self.lpips_net: Optional[nn.Module] = None
         self.eot_k = max(1, int(eot_k))
         self.use_ste_uint8 = bool(use_ste_uint8)
         self.ssim_fn = DifferentiableSSIMLoss()
@@ -261,6 +367,9 @@ class StegaCLAdaptationLoss(nn.Module):
             robust_crop_size=robust_crop_size,
             pad_size=pad_size,
             noise_std=eot_noise_std,
+            jpeg_proxy=jpeg_proxy,
+            jpeg_prob=jpeg_prob,
+            jpeg_qualities=jpeg_qualities,
         )
 
     def forward(
@@ -318,7 +427,7 @@ class StegaCLAdaptationLoss(nn.Module):
             + self.lambda_push * l_push
             + self.lambda_cons * l_cons
         )
-        return total, {
+        metrics: Dict[str, float] = {
             "total": float(total.item()),
             "g_loss": float(g_loss.item()),
             "l_bar": float(l_bar.item()),
@@ -329,6 +438,18 @@ class StegaCLAdaptationLoss(nn.Module):
             "l_cons": float(l_cons.item()),
             "train_surr_eot_asr": 100.0 * surr_hits / max(1, surr_tot),
         }
+        if self.lambda_lpips > 0.0:
+            if self.lpips_net is None:
+                import lpips  # lazy import
+                net_lp = lpips.LPIPS(net="alex", verbose=False).to(cover_img.device).eval()
+                for p in net_lp.parameters():
+                    p.requires_grad_(False)
+                self.lpips_net = net_lp
+            l_lp = self.lpips_net(p_q * 2.0 - 1.0, cover_img * 2.0 - 1.0).mean()
+            total = total + self.lambda_lpips * l_lp
+            metrics["l_lpips"] = float(l_lp.item())
+            metrics["total"] = float(total.item())
+        return total, metrics
 
 
 def compute_linear_cka(x: np.ndarray, y: np.ndarray) -> float:

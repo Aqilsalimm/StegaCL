@@ -113,6 +113,48 @@ baselines:
     patch_size: 3
     corners: all_four
     pixel_value: 255
+  narcissus:
+    eps_255: 16.0
+    steps: 200
+    lr: 0.01
+    batch_size: 64
+    test_multipliers: [1.0, 3.0]
+  cssba_noninv:
+    unet_base: 70
+    lr: 2.0e-4
+
+preprocessing_defenses:
+  jpeg_qualities: [75, 50]
+  gaussian_blur_sigma: 0.5
+  bit_depth: 5
+
+modern_defenses:
+  anp:
+    val_n: 2500
+    epochs: 10
+    lr: 0.2
+    eps: 0.4
+    alpha: 0.2
+    max_cda_drop: 3.0
+    max_cda_drop_secondary: 5.0
+  nad:
+    val_n: 2500
+    teacher_epochs: 10
+    student_epochs: 20
+    lr: 0.01
+    beta: 500.0
+  asd:
+    epochs: 120
+    warmup_epochs: 20
+    split_interval: 15
+    batch_size: 128
+    lr: 0.1
+
+disjoint_surrogate:
+  epochs: 200
+  lr: 0.1
+  milestones: [100, 150]
+  gamma: 0.1
 
 defenses:
   strip_n: 500

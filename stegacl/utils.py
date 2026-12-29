@@ -79,9 +79,13 @@ def save_csv(rows: Sequence[Dict[str, Any]], path: str | Path) -> Path:
     if not rows:
         out.write_text("", encoding="utf-8")
         return out
-    fieldnames = list(rows[0].keys())
+    fieldnames: List[str] = []
+    for r in rows:
+        for k in r.keys():
+            if k not in fieldnames:
+                fieldnames.append(k)
     with open(out, "w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
         writer.writeheader()
         writer.writerows(rows)
     return out

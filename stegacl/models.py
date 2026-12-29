@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torchvision import models as tv_models
 
 from .utils import dataset_stats, extract_state_dict, sha256_file
 
@@ -88,6 +89,15 @@ class VGG19BNClassifier(nn.Module):
                 break
         return out
 
+    def forward_multilayer_maps(self, x: torch.Tensor) -> List[torch.Tensor]:
+        maps: List[torch.Tensor] = []
+        h = x
+        for idx, layer in enumerate(self.features):
+            h = layer(h)
+            if idx in (26, 39, 52):
+                maps.append(h)
+        return maps
+
     def last_conv_layer(self) -> nn.Conv2d:
         return [m for m in self.features if isinstance(m, nn.Conv2d)][-1]
 
@@ -161,8 +171,101 @@ class ResNet18Classifier(nn.Module):
         _, logits = self.forward_features_and_logits(x)
         return logits
 
+    def forward_multilayer_maps(self, x: torch.Tensor) -> List[torch.Tensor]:
+        b = self.backbone
+        out = F.relu(b.bn1(b.conv1(x)))
+        g1 = b.layer1(out)
+        g2 = b.layer2(g1)
+        g3 = b.layer3(g2)
+        g4 = b.layer4(g3)
+        return [g2, g3, g4]
+
     def last_conv_layer(self) -> nn.Conv2d:
         return self.backbone.layer4[-1].conv2
+
+
+class DenseNet121Classifier(nn.Module):
+    """CIFAR/GTSRB-adapted DenseNet-121 (3x3 stride-1 stem, zero initial MaxPool)."""
+
+    def __init__(self, num_classes: int = 10, image_size: int = 32):
+        super().__init__()
+        self.arch_name = "densenet121"
+        self.image_size = int(image_size)
+        m = tv_models.densenet121(weights=None)
+        m.features.conv0 = nn.Conv2d(3, 64, kernel_size=3, stride=1, padding=1, bias=False)
+        m.features.pool0 = nn.Identity()
+        m.classifier = nn.Linear(m.classifier.in_features, int(num_classes))
+        self.backbone = m
+
+    def forward_features_and_logits(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        feat = F.relu(self.backbone.features(x), inplace=False)
+        out = F.adaptive_avg_pool2d(feat, (1, 1)).reshape(x.size(0), -1)
+        return out, self.backbone.classifier(out)
+
+    def forward_multilayer_maps(self, x: torch.Tensor) -> List[torch.Tensor]:
+        maps: List[torch.Tensor] = []
+        h = x
+        for name, mod in self.backbone.features.named_children():
+            h = mod(h)
+            if name in ("denseblock2", "denseblock3", "denseblock4"):
+                maps.append(h)
+        return maps
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        _, logits = self.forward_features_and_logits(x)
+        return logits
+
+    def last_conv_layer(self) -> nn.Conv2d:
+        return [m for m in self.backbone.features.modules() if isinstance(m, nn.Conv2d)][-1]
+
+
+class _ConvBlock(nn.Module):
+    def __init__(self, in_c: int, out_c: int):
+        super().__init__()
+        self.net = nn.Sequential(
+            nn.Conv2d(in_c, out_c, 3, padding=1, bias=False),
+            nn.BatchNorm2d(out_c),
+            nn.LeakyReLU(0.2, inplace=True),
+            nn.Conv2d(out_c, out_c, 3, padding=1, bias=False),
+            nn.BatchNorm2d(out_c),
+            nn.LeakyReLU(0.2, inplace=True),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net(x)
+
+
+class NonInvStegoUNet(nn.Module):
+    """Non-invertible residual U-Net matched to HiNet's ~4.05M parameter budget."""
+
+    def __init__(self, in_ch: int = 6, base: int = 70):
+        super().__init__()
+        self.enc1 = _ConvBlock(in_ch, base)
+        self.enc2 = _ConvBlock(base, base * 2)
+        self.enc3 = _ConvBlock(base * 2, base * 4)
+        self.bott = _ConvBlock(base * 4, base * 4)
+        self.dec3 = _ConvBlock(base * 8, base * 2)
+        self.dec2 = _ConvBlock(base * 4, base)
+        self.dec1 = _ConvBlock(base * 2, base)
+        self.head = nn.Conv2d(base, 3, 1)
+        nn.init.normal_(self.head.weight, mean=0.0, std=0.01)
+        nn.init.zeros_(self.head.bias)
+
+    def forward(self, cover_01: torch.Tensor, trigger_01: torch.Tensor) -> torch.Tensor:
+        x = torch.cat([cover_01, trigger_01], dim=1)
+        e1 = self.enc1(x)
+        e2 = self.enc2(F.avg_pool2d(e1, 2))
+        e3 = self.enc3(F.avg_pool2d(e2, 2))
+        bt = self.bott(e3)
+        d3 = self.dec3(torch.cat([bt, e3], dim=1))
+        d2 = self.dec2(torch.cat([F.interpolate(d3, size=e2.shape[-2:], mode="bilinear", align_corners=False), e2], dim=1))
+        d1 = self.dec1(torch.cat([F.interpolate(d2, size=e1.shape[-2:], mode="bilinear", align_corners=False), e1], dim=1))
+        delta = torch.tanh(self.head(d1)) * 0.25
+        return (cover_01 + delta).clamp(0.0, 1.0)
+
+
+def count_params(model: nn.Module) -> int:
+    return sum(p.numel() for p in model.parameters())
 
 
 def build_classifier(
@@ -176,6 +279,8 @@ def build_classifier(
         model: nn.Module = VGG19BNClassifier(num_classes=num_classes, image_size=image_size)
     elif a in ("resnet18", "resnet18_cifar", "resnet18_gtsrb"):
         model = ResNet18Classifier(num_classes=num_classes, image_size=image_size)
+    elif a in ("densenet121", "densenet121_cifar"):
+        model = DenseNet121Classifier(num_classes=num_classes, image_size=image_size)
     else:
         raise ValueError(f"Unsupported architecture: {arch}")
     if device is not None:

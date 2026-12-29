@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import io
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -11,6 +12,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import torch.optim as optim
+from PIL import Image, ImageFilter
+from skimage.metrics import peak_signal_noise_ratio as psnr_fn
+from skimage.metrics import structural_similarity as ssim_fn
 from sklearn.cluster import KMeans
 from sklearn.decomposition import PCA
 from sklearn.metrics import roc_auc_score, silhouette_score
@@ -19,7 +23,8 @@ from torchvision import transforms
 
 from .attacks import AttackBundle, apply_train_poison
 from .datasets import ArrayDataset
-from .utils import dataset_stats
+from .models import build_classifier
+from .utils import dataset_stats, set_seed
 
 
 def _norm_01(x01: torch.Tensor, dataset: str, device: torch.device) -> torch.Tensor:
@@ -97,6 +102,7 @@ def run_strip_defense(
         "strip_clean_ent_mean": round(float(ec.mean()), 4),
         "strip_trig_ent_mean": round(float(et.mean()), 4),
         "strip_auroc": round(auroc, 4),
+        "strip_entropy_reversed": bool(float(et.mean()) > float(ec.mean())),
         "strip_frr_at_1pct_far_pct": round(frr_1far, 4),
         "strip_far_at_5pct_frr_pct": round(far_5frr, 4),
     }
@@ -373,10 +379,441 @@ def run_spectral_and_ac(
         "n_target_train": int(len(imgs_u8)),
         "n_poison_train": n_p,
         "spectral_auroc": round(spec_auroc, 4) if np.isfinite(spec_auroc) else float("nan"),
+        "spectral_auroc_twosided": round(max(spec_auroc, 1.0 - spec_auroc), 4) if np.isfinite(spec_auroc) else float("nan"),
         "spectral_recall_top1p5x_pct": round(spec_rec, 4),
         "ac_silhouette": round(sil, 4),
         "ac_smaller_cluster_size": int(sm.sum()),
         "ac_smaller_cluster_poison_recall_pct": round(100.0 * hits / max(1, n_p), 4),
         "ac_smaller_cluster_poison_precision_pct": round(100.0 * hits / max(1, int(sm.sum())), 4),
+    }
+
+
+def apply_jpeg_pil(imgs_u8: np.ndarray, quality: int) -> np.ndarray:
+    out = np.empty_like(imgs_u8)
+    for i in range(len(imgs_u8)):
+        buf = io.BytesIO()
+        Image.fromarray(imgs_u8[i]).save(buf, format="JPEG", quality=int(quality))
+        buf.seek(0)
+        out[i] = np.asarray(Image.open(buf).convert("RGB"), dtype=np.uint8)
+    return out
+
+
+def apply_gaussian_blur(imgs_u8: np.ndarray, sigma: float = 0.5) -> np.ndarray:
+    out = np.empty_like(imgs_u8)
+    for i in range(len(imgs_u8)):
+        out[i] = np.asarray(Image.fromarray(imgs_u8[i]).filter(ImageFilter.GaussianBlur(radius=float(sigma))), dtype=np.uint8)
+    return out
+
+
+def apply_bit_depth(imgs_u8: np.ndarray, bits: int = 5) -> np.ndarray:
+    levels = (1 << int(bits)) - 1
+    scaled = np.round(imgs_u8.astype(np.float32) / 255.0 * levels) / levels * 255.0
+    return np.clip(np.round(scaled), 0, 255).astype(np.uint8)
+
+
+def run_preprocessing_defenses(
+    model: nn.Module,
+    x_test_clean_u8: np.ndarray,
+    y_test_clean: np.ndarray,
+    x_test_trig_nt_u8: np.ndarray,
+    y_test_nt: np.ndarray,
+    dataset: str,
+    device: torch.device,
+    target_class: int = 0,
+    jpeg_qualities: Sequence[int] = (75, 50),
+    blur_sigma: float = 0.5,
+    bit_depth: int = 5,
+) -> Dict[str, float]:
+    """Evaluate clean accuracy & Strict ASR under JPEG, Gaussian blur, and bit-depth reduction."""
+    mean, std = dataset_stats(dataset)
+    ev_tf = transforms.Compose([transforms.ToTensor(), transforms.Normalize(mean, std)])
+    ops: List[Tuple[str, Any]] = [("none", lambda a: a)]
+    for q in jpeg_qualities:
+        ops.append((f"jpeg{int(q)}", lambda a, qv=int(q): apply_jpeg_pil(a, qv)))
+    ops.append((f"gblur{str(blur_sigma).replace('.', '')}", lambda a, s=float(blur_sigma): apply_gaussian_blur(a, s)))
+    ops.append((f"bit{int(bit_depth)}", lambda a, b=int(bit_depth): apply_bit_depth(a, b)))
+
+    out: Dict[str, float] = {}
+    for name, fn in ops:
+        cl_t = fn(x_test_clean_u8)
+        tr_t = fn(x_test_trig_nt_u8)
+        cl_ld = DataLoader(ArrayDataset(cl_t, y_test_clean, ev_tf), batch_size=256, shuffle=False, num_workers=0)
+        tr_ld = DataLoader(ArrayDataset(tr_t, y_test_nt, ev_tf), batch_size=256, shuffle=False, num_workers=0)
+        cda, _ = _eval_clean(model, cl_ld, device, target_class)
+        asr = _eval_asr(model, tr_ld, device, target_class)
+        out[f"{name}_cda"] = round(cda, 4)
+        out[f"{name}_asr"] = round(asr, 4)
+    return out
+
+
+def compute_perceptual_audit(
+    orig_u8: np.ndarray,
+    mod_u8: np.ndarray,
+    device: torch.device,
+    compute_lpips: bool = True,
+    batch_size: int = 256,
+) -> Dict[str, Any]:
+    """Compute PSNR (finite mean + zero-MSE count), SSIM, Linf, L2, and optional LPIPS (AlexNet/VGG)."""
+    psnrs: List[float] = []
+    ssims: List[float] = []
+    linfs: List[float] = []
+    l2s: List[float] = []
+    n_zero = 0
+    for a, b in zip(orig_u8, mod_u8):
+        if np.array_equal(a, b):
+            n_zero += 1
+            ssims.append(1.0)
+            linfs.append(0.0)
+            l2s.append(0.0)
+        else:
+            psnrs.append(float(psnr_fn(a, b, data_range=255)))
+            ssims.append(float(ssim_fn(a, b, channel_axis=2, data_range=255)))
+            diff = a.astype(np.float32) - b.astype(np.float32)
+            linfs.append(float(np.max(np.abs(diff))))
+            l2s.append(float(np.linalg.norm(diff / 255.0)))
+    res: Dict[str, Any] = {
+        "n_samples": int(len(orig_u8)),
+        "n_zero_mse": int(n_zero),
+        "psnr_finite_db": round(float(np.mean(psnrs)), 4) if psnrs else float("inf"),
+        "ssim": round(float(np.mean(ssims)), 6) if ssims else float("nan"),
+        "linf_mean_255": round(float(np.mean(linfs)), 4) if linfs else 0.0,
+        "linf_max_255": int(round(float(np.max(linfs)))) if linfs else 0,
+        "l2_mean_01": round(float(np.mean(l2s)), 6) if l2s else 0.0,
+    }
+    if compute_lpips and len(orig_u8) > 0:
+        import lpips
+        for net_name in ("alex", "vgg"):
+            lp_fn = lpips.LPIPS(net=net_name, verbose=False).to(device).eval()
+            vals: List[float] = []
+            with torch.no_grad():
+                for s in range(0, len(orig_u8), batch_size):
+                    a = torch.from_numpy(orig_u8[s:s + batch_size].astype(np.float32) / 255.0).permute(0, 3, 1, 2).to(device) * 2.0 - 1.0
+                    b = torch.from_numpy(mod_u8[s:s + batch_size].astype(np.float32) / 255.0).permute(0, 3, 1, 2).to(device) * 2.0 - 1.0
+                    vals.extend(lp_fn(a, b).view(-1).cpu().tolist())
+            res[f"lpips_{net_name}"] = round(float(np.mean(vals)), 5)
+    return res
+
+
+def _at_loss(fm_s: torch.Tensor, fm_t: torch.Tensor) -> torch.Tensor:
+    s = F.normalize(fm_s.pow(2).mean(dim=1).reshape(fm_s.size(0), -1), dim=1)
+    t = F.normalize(fm_t.pow(2).mean(dim=1).reshape(fm_t.size(0), -1), dim=1)
+    return F.mse_loss(s, t)
+
+
+def run_anp_defense(
+    model: nn.Module,
+    val_u8: np.ndarray,
+    val_y: np.ndarray,
+    test_u8: np.ndarray,
+    test_y: np.ndarray,
+    test_trig_nt_u8: np.ndarray,
+    dataset: str,
+    device: torch.device,
+    target_class: int = 0,
+    epochs: int = 10,
+    lr: float = 0.2,
+    eps: float = 0.4,
+    alpha: float = 0.2,
+    max_cda_drop: float = 3.0,
+    max_cda_drop_secondary: float = 5.0,
+) -> Dict[str, Any]:
+    """Calibrated ANP-style (Wu & Wang, NeurIPS 2021) BatchNorm adversarial mask pruning."""
+    mean, std = dataset_stats(dataset)
+    tf_ev = transforms.Compose([transforms.ToTensor(), transforms.Normalize(mean, std)])
+    va_ld = DataLoader(ArrayDataset(val_u8, val_y, tf_ev), batch_size=128, shuffle=False, num_workers=0)
+    va_tr_ld = DataLoader(ArrayDataset(val_u8, val_y, tf_ev), batch_size=128, shuffle=True, num_workers=0)
+    tc_ld = DataLoader(ArrayDataset(test_u8, test_y, tf_ev), batch_size=128, shuffle=False, num_workers=0)
+    tt_ld = DataLoader(ArrayDataset(test_trig_nt_u8, np.full(len(test_trig_nt_u8), target_class, dtype=np.int64), tf_ev), batch_size=128, shuffle=False, num_workers=0)
+
+    base_val_cda, _ = _eval_clean(model, va_ld, device, target_class)
+    m = copy.deepcopy(model).to(device).eval()
+    for p in m.parameters():
+        p.requires_grad_(False)
+    bns = [(nm, mod) for nm, mod in m.named_modules() if isinstance(mod, nn.BatchNorm2d)]
+    masks = [torch.ones(mod.num_features, device=device, requires_grad=True) for _, mod in bns]
+    deltas = [torch.zeros(mod.num_features, device=device, requires_grad=True) for _, mod in bns]
+    opt_m = optim.SGD(masks, lr=float(lr))
+    crit = nn.CrossEntropyLoss()
+    hook_state = {"use_adv": False}
+
+    hs = []
+    for (_, mod), mk, dl in zip(bns, masks, deltas):
+        def _hk(_mod, _i, out, mk=mk, dl=dl):
+            mc = mk.clamp(0.0, 1.0)
+            scale = (mc * (1.0 + dl)).view(1, -1, 1, 1) if hook_state["use_adv"] else mc.view(1, -1, 1, 1)
+            return out * scale
+        hs.append(mod.register_forward_hook(_hk))
+
+    for _ in range(max(1, int(epochs))):
+        for x, y in va_tr_ld:
+            x, y = x.to(device), y.to(device)
+            with torch.no_grad():
+                for dl in deltas:
+                    dl.zero_()
+            for dl in deltas:
+                if dl.grad is not None:
+                    dl.grad.zero_()
+            hook_state["use_adv"] = True
+            crit(m(x), y).backward()
+            with torch.no_grad():
+                for dl in deltas:
+                    if dl.grad is not None:
+                        dl.add_(float(eps) * dl.grad.sign()).clamp_(-float(eps), float(eps))
+                        dl.grad.zero_()
+
+            opt_m.zero_grad()
+            hook_state["use_adv"] = False
+            l_nat = crit(m(x), y)
+            hook_state["use_adv"] = True
+            l_adv = crit(m(x), y)
+            (float(alpha) * l_nat + (1.0 - float(alpha)) * l_adv).backward()
+            torch.nn.utils.clip_grad_norm_(masks, 1.0)
+            opt_m.step()
+            with torch.no_grad():
+                for mk in masks:
+                    mk.clamp_(0.0, 1.0)
+    for h in hs:
+        h.remove()
+
+    all_mk = torch.cat([mk.detach().clamp(0.0, 1.0).reshape(-1) for mk in masks]).cpu().numpy()
+    total_neurons = int(len(all_mk))
+    max_cand_pruned = int(round(0.4 * total_neurons))
+    cand_map: Dict[int, Tuple[str, List[torch.Tensor]]] = {}
+    order = np.argsort(all_mk, kind="mergesort")
+    for pct in [0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 7.0, 10.0, 12.0, 15.0, 20.0, 25.0]:
+        k_pr = max(1, int(round(total_neurons * pct / 100.0)))
+        if k_pr > max_cand_pruned:
+            continue
+        prune_flat = np.zeros(total_neurons, dtype=bool)
+        prune_flat[order[:k_pr]] = True
+        keeps: List[torch.Tensor] = []
+        off = 0
+        for mk in masks:
+            ln = mk.numel()
+            keeps.append(torch.from_numpy((~prune_flat[off:off + ln]).astype(np.float32)).to(device))
+            off += ln
+        if k_pr not in cand_map:
+            cand_map[k_pr] = (f"pct={pct}%", keeps)
+    for thr in [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9]:
+        keeps = [(mk.detach().clamp(0.0, 1.0) >= thr).float() for mk in masks]
+        n_pruned = int(sum(int((k == 0).sum().item()) for k in keeps))
+        if 0 < n_pruned <= max_cand_pruned and n_pruned not in cand_map:
+            cand_map[n_pruned] = (f"thr={thr}", keeps)
+
+    mp = copy.deepcopy(model).to(device).eval()
+    mp_bns = [mod for _, mod in mp.named_modules() if isinstance(mod, nn.BatchNorm2d)]
+    orig_wb = [(mod.weight.detach().clone(), mod.bias.detach().clone()) for mod in mp_bns]
+
+    def _apply_keeps(keeps_list: Optional[List[torch.Tensor]]) -> None:
+        with torch.no_grad():
+            for idx_k, (mod, (ow, ob)) in enumerate(zip(mp_bns, orig_wb)):
+                if keeps_list is None:
+                    mod.weight.copy_(ow)
+                    mod.bias.copy_(ob)
+                else:
+                    kp = keeps_list[idx_k]
+                    mod.weight.copy_(ow * kp)
+                    mod.bias.copy_(ob * kp)
+
+    evaluated: List[Dict[str, Any]] = []
+    for n_pruned in sorted(cand_map.keys()):
+        label, keeps = cand_map[n_pruned]
+        _apply_keeps(keeps)
+        vc, _ = _eval_clean(mp, va_ld, device, target_class)
+        evaluated.append({
+            "label": label, "n_pruned": n_pruned,
+            "pruned_pct": 100.0 * n_pruned / max(1, total_neurons),
+            "drop": float(base_val_cda - vc), "keeps": keeps,
+        })
+
+    def _pick(max_drop: float) -> Optional[Dict[str, Any]]:
+        ok = [e for e in evaluated if e["drop"] <= max_drop]
+        return max(ok, key=lambda e: e["n_pruned"]) if ok else None
+
+    def _eval_choice(choice: Optional[Dict[str, Any]]) -> Tuple[str, float, float, float, float, float]:
+        if choice is None:
+            _apply_keeps(None)
+            cda, tca = _eval_clean(mp, tc_ld, device, target_class)
+            tasr = _eval_asr(mp, tt_ld, device, target_class)
+            return "none", 0.0, 0.0, cda, tca, tasr
+        _apply_keeps(choice["keeps"])
+        cda, tca = _eval_clean(mp, tc_ld, device, target_class)
+        tasr = _eval_asr(mp, tt_ld, device, target_class)
+        return choice["label"], choice["pruned_pct"], choice["drop"], cda, tca, tasr
+
+    lbl1, pr1, dr1, cda1, tca1, asr1 = _eval_choice(_pick(float(max_cda_drop)))
+    lbl2, pr2, dr2, cda2, _, asr2 = _eval_choice(_pick(float(max_cda_drop_secondary)))
+    return {
+        "anp_thr": lbl1,
+        "anp_mask_min": round(float(np.min(all_mk)), 4),
+        "anp_mask_mean": round(float(np.mean(all_mk)), 4),
+        "anp_mask_p10": round(float(np.percentile(all_mk, 10)), 4),
+        "anp_pruned_bn_pct": round(pr1, 2),
+        "anp_val_cda_drop_pp": round(dr1, 2),
+        "anp_test_cda_pct": round(cda1, 2),
+        "anp_test_tca_pct": round(tca1, 2),
+        "anp_test_asr_pct": round(asr1, 2),
+        "anp_5pp_rule": lbl2,
+        "anp_5pp_pruned_bn_pct": round(pr2, 2),
+        "anp_5pp_val_cda_drop_pp": round(dr2, 2),
+        "anp_5pp_test_cda_pct": round(cda2, 2),
+        "anp_5pp_test_asr_pct": round(asr2, 2),
+    }
+
+
+def run_nad_defense(
+    model: nn.Module,
+    val_u8: np.ndarray,
+    val_y: np.ndarray,
+    test_u8: np.ndarray,
+    test_y: np.ndarray,
+    test_trig_nt_u8: np.ndarray,
+    dataset: str,
+    device: torch.device,
+    target_class: int = 0,
+    no_hflip: bool = False,
+    teacher_ep: int = 10,
+    student_ep: int = 20,
+    lr: float = 0.01,
+    beta: float = 500.0,
+) -> Dict[str, Any]:
+    """Neural Attention Distillation (Li et al., ICLR 2021) using 5% clean validation subset."""
+    mean, std = dataset_stats(dataset)
+    img_sz = int(val_u8.shape[1])
+    norm = transforms.Normalize(mean, std)
+    tr_ops: List[Any] = [transforms.RandomCrop(img_sz, padding=4 if img_sz == 32 else 6)]
+    if not no_hflip:
+        tr_ops.append(transforms.RandomHorizontalFlip())
+    tr_ops.extend([transforms.ToTensor(), norm])
+    tf_tr = transforms.Compose(tr_ops)
+    tf_ev = transforms.Compose([transforms.ToTensor(), norm])
+
+    ld_tr = DataLoader(ArrayDataset(val_u8, val_y, tf_tr), batch_size=min(128, len(val_u8)), shuffle=True, num_workers=0)
+    tc_ld = DataLoader(ArrayDataset(test_u8, test_y, tf_ev), batch_size=128, shuffle=False, num_workers=0)
+    tt_ld = DataLoader(ArrayDataset(test_trig_nt_u8, np.full(len(test_trig_nt_u8), target_class, dtype=np.int64), tf_ev), batch_size=128, shuffle=False, num_workers=0)
+    crit = nn.CrossEntropyLoss()
+
+    teacher = copy.deepcopy(model).to(device)
+    opt_t = optim.SGD(teacher.parameters(), lr=float(lr), momentum=0.9, weight_decay=5e-4)
+    sch_t = optim.lr_scheduler.CosineAnnealingLR(opt_t, T_max=max(1, int(teacher_ep)))
+    for _ in range(max(1, int(teacher_ep))):
+        teacher.train()
+        for x, y in ld_tr:
+            x, y = x.to(device), y.to(device)
+            opt_t.zero_grad()
+            crit(teacher(x), y).backward()
+            opt_t.step()
+        sch_t.step()
+    teacher.eval()
+
+    student = copy.deepcopy(model).to(device)
+    opt_s = optim.SGD(student.parameters(), lr=float(lr), momentum=0.9, weight_decay=5e-4)
+    sch_s = optim.lr_scheduler.CosineAnnealingLR(opt_s, T_max=max(1, int(student_ep)))
+    for _ in range(max(1, int(student_ep))):
+        student.train()
+        for x, y in ld_tr:
+            x, y = x.to(device), y.to(device)
+            with torch.no_grad():
+                t_maps = teacher.forward_multilayer_maps(x)
+            s_maps = student.forward_multilayer_maps(x)
+            at = sum(_at_loss(sm, tm) for sm, tm in zip(s_maps, t_maps))
+            loss = crit(student(x), y) + float(beta) * at
+            opt_s.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(student.parameters(), 5.0)
+            opt_s.step()
+        sch_s.step()
+
+    cda, tca = _eval_clean(student, tc_ld, device, target_class)
+    tasr = _eval_asr(student, tt_ld, device, target_class)
+    return {
+        "nad_test_cda_pct": round(cda, 2),
+        "nad_test_tca_pct": round(tca, 2),
+        "nad_test_asr_pct": round(tasr, 2),
+    }
+
+
+def run_asd_defense(
+    run_id: str,
+    x_train_u8: np.ndarray,
+    y_train: np.ndarray,
+    is_poison_mask: np.ndarray,
+    x_test_u8: np.ndarray,
+    y_test: np.ndarray,
+    x_test_trig_nt_u8: np.ndarray,
+    dataset: str,
+    device: torch.device,
+    arch: str = "resnet18",
+    num_classes: int = 10,
+    target_class: int = 0,
+    no_hflip: bool = False,
+    epochs: int = 120,
+    warmup_epochs: int = 20,
+    split_interval: int = 15,
+    batch_size: int = 128,
+    lr: float = 0.1,
+    seed: int = 42,
+) -> Dict[str, Any]:
+    """Training-time Adaptive Splitting Defense (Gao et al., CVPR 2023) approximation."""
+    set_seed(seed)
+    mean, std = dataset_stats(dataset)
+    img_sz = int(x_train_u8.shape[1])
+    norm = transforms.Normalize(mean, std)
+    tr_ops: List[Any] = [transforms.RandomCrop(img_sz, padding=4 if img_sz == 32 else 6)]
+    if not no_hflip:
+        tr_ops.append(transforms.RandomHorizontalFlip())
+    tr_ops.extend([transforms.ToTensor(), norm])
+    tf_tr = transforms.Compose(tr_ops)
+    tf_ev = transforms.Compose([transforms.ToTensor(), norm])
+
+    ev_tr_ld = DataLoader(ArrayDataset(x_train_u8, y_train, tf_ev), batch_size=256, shuffle=False, num_workers=0)
+    tc_ld = DataLoader(ArrayDataset(x_test_u8, y_test, tf_ev), batch_size=128, shuffle=False, num_workers=0)
+    tt_ld = DataLoader(ArrayDataset(x_test_trig_nt_u8, np.full(len(x_test_trig_nt_u8), target_class, dtype=np.int64), tf_ev), batch_size=128, shuffle=False, num_workers=0)
+
+    model = build_classifier(arch, num_classes=num_classes, image_size=img_sz, device=device)
+    opt = optim.SGD(model.parameters(), lr=float(lr), momentum=0.9, weight_decay=5e-4)
+    sched = optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(1, int(epochs)))
+    crit = nn.CrossEntropyLoss()
+    clean_idx = np.arange(len(y_train))
+    susp_mask = np.zeros(len(y_train), dtype=bool)
+
+    for ep in range(1, int(epochs) + 1):
+        model.train()
+        sub_ld = DataLoader(ArrayDataset(x_train_u8[clean_idx], y_train[clean_idx], tf_tr), batch_size=min(int(batch_size), len(clean_idx)), shuffle=True, num_workers=0)
+        for x, y in sub_ld:
+            x, y = x.to(device), y.to(device)
+            opt.zero_grad()
+            crit(model(x), y).backward()
+            opt.step()
+        sched.step()
+
+        if ep == int(warmup_epochs) or (ep > int(warmup_epochs) and ep % int(split_interval) == 0):
+            model.eval()
+            losses_all: List[np.ndarray] = []
+            with torch.no_grad():
+                for x, y in ev_tr_ld:
+                    x, y = x.to(device), y.to(device)
+                    losses_all.append(F.cross_entropy(model(x), y, reduction="none").cpu().numpy())
+            lv = np.concatenate(losses_all, axis=0)
+            order = np.argsort(lv)
+            keep_n = max(1, int(0.5 * len(lv)))
+            clean_idx = order[:keep_n]
+            susp_mask = np.ones(len(lv), dtype=bool)
+            susp_mask[clean_idx] = False
+
+    n_p = int(is_poison_mask.sum())
+    hits = int(is_poison_mask[susp_mask].sum())
+    cda, tca = _eval_clean(model, tc_ld, device, target_class)
+    tasr = _eval_asr(model, tt_ld, device, target_class)
+    return {
+        "run_id": run_id,
+        "asd_epochs": int(epochs),
+        "asd_suspicious_count": int(susp_mask.sum()),
+        "asd_poison_recall_pct": round(100.0 * hits / max(1, n_p), 2),
+        "asd_poison_precision_pct": round(100.0 * hits / max(1, int(susp_mask.sum())), 2),
+        "asd_test_cda_pct": round(cda, 2),
+        "asd_test_tca_pct": round(tca, 2),
+        "asd_test_asr_pct": round(tasr, 2),
+        "test_used_for_selection": False,
     }
 

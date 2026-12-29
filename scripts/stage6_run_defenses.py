@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage 6: Evaluate four backdoor defense families (STRIP, Neural Cleanse, Fine-Pruning+CleanFT, Spectral & AC)."""
+"""Stage 6: Classic 4-family backdoor defenses + preprocessing stress tests (converged last_ep default)."""
 from __future__ import annotations
 
 import argparse
@@ -23,6 +23,7 @@ from stegacl.datasets import (
 from stegacl.defenses import (
     run_fine_pruning,
     run_neural_cleanse,
+    run_preprocessing_defenses,
     run_spectral_and_ac,
     run_strip_defense,
 )
@@ -30,12 +31,21 @@ from stegacl.models import FrozenSurrogateEnsemble, build_classifier, load_class
 from stegacl.utils import get_device, load_yaml, resolve_repo_path, save_csv, save_json, set_seed, sha256_file
 
 
+_CKPT_MAP = {
+    "last_ep": ("last_checkpoint.pth.tar", "last_checkpoint_sha256"),
+    "best_val_cda": ("best_val_cda_checkpoint.pth.tar", "best_val_cda_checkpoint_sha256"),
+    "best_val": ("best_validation_checkpoint.pth.tar", "selected_checkpoint_sha256"),
+}
+
+
 def main() -> None:
-    p = argparse.ArgumentParser(description="Stage 6: Run 4-family backdoor defense suite on best_val checkpoints.")
+    p = argparse.ArgumentParser(description="Stage 6: Run 4-family defenses + preprocessing stress tests.")
     p.add_argument("--config", default="configs/cifar10_stegacl.yaml")
     p.add_argument("--data-root", default=str(REPO_ROOT / "data"))
     p.add_argument("--surrogate-ckpt", required=True)
     p.add_argument("--victims-dir", required=True)
+    p.add_argument("--ckpt-kind", choices=["last_ep", "best_val_cda", "best_val"], default="last_ep")
+    p.add_argument("--skip-preprocessing", action="store_true")
     p.add_argument("--out-dir", default=None)
     p.add_argument("--smoke-test", action="store_true")
     args = p.parse_args()
@@ -50,6 +60,7 @@ def main() -> None:
     device = get_device(True)
 
     dc = cfg["defenses"]
+    pc = cfg.get("preprocessing_defenses", {})
     victims_dir = Path(args.victims_dir)
     out_dir = Path(args.out_dir) if args.out_dir else (REPO_ROOT / "outputs" / ds / "stage6_defenses")
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -84,30 +95,39 @@ def main() -> None:
     if not summaries:
         raise FileNotFoundError(f"No selection_summary.json found under {victims_dir}")
 
+    ckpt_name, sha_key = _CKPT_MAP[args.ckpt_kind]
     rows: List[Dict[str, object]] = []
+    preproc_rows: List[Dict[str, object]] = []
     fp_curves_all: List[Dict[str, object]] = []
     bundle_cache = {}
     for sf in summaries:
         sj = json.loads(sf.read_text(encoding="utf-8"))
+        ml = str(sj["method"]).lower()
+        if ml == "clean_0pct":
+            continue
         run_dir = sf.parent
-        ml, arch, tgt_cls = str(sj["method"]), str(sj["arch"]), int(sj["target_class"])
-        key = (ml, sj.get("ftl_checkpoint"))
+        arch, tgt_cls = str(sj["arch"]), int(sj["target_class"])
+        key = (ml, sj.get("ftl_checkpoint"), sj.get("narcissus_delta_path"))
         if key not in bundle_cache:
             bundle_cache[key] = build_attack_bundle(
                 method=ml, image_size=img_sz, device=device,
                 ftl_ckpt_path=sj.get("ftl_checkpoint"), trigger_path=trig_path,
                 baseline_cfg=cfg.get("baselines", {}).get(ml, {}),
+                additive_delta_path=sj.get("narcissus_delta_path"),
             )
         bundle = bundle_cache[key]
 
-        ckpt_p = run_dir / "best_validation_checkpoint.pth.tar"
-        assert sha256_file(ckpt_p) == sj["selected_checkpoint_sha256"]
+        ckpt_p = run_dir / ckpt_name
+        if not ckpt_p.is_file():
+            continue
+        if sha_key in sj and sj[sha_key]:
+            assert sha256_file(ckpt_p) == sj[sha_key], f"SHA-256 mismatch for {ckpt_p}"
         model = build_classifier(arch, num_classes=num_cls, image_size=img_sz, device=device)
         load_classifier_weights(model, ckpt_p, device)
         model.eval()
 
         nt_mask = te_lbl != tgt_cls
-        te_trig_nt = apply_test_trigger(te_img[nt_mask], bundle)
+        te_trig_nt = apply_test_trigger(te_img[nt_mask], bundle, mult=1.0)
         y_te_nt = te_lbl[nt_mask]
 
         strip_m = run_strip_defense(
@@ -138,22 +158,37 @@ def main() -> None:
             adv_step_size_255=float(sj["adv_step_size_255"]),
             spectral_mult=float(dc["spectral_multiplier"]), ac_pca_dims=int(dc["ac_pca_dims"]), seed=seed,
         )
-        row = {"run_id": sj["run_id"], "dataset": ds, "method": ml, "arch": arch, "adv_eps_255": sj["adv_eps_255"], **strip_m, **nc_m, **fp_m, **spec_m}
+        row = {
+            "run_id": sj["run_id"], "dataset": ds, "checkpoint_kind": args.ckpt_kind,
+            "method": ml, "arch": arch, "adv_eps_255": sj["adv_eps_255"],
+            **strip_m, **nc_m, **fp_m, **spec_m,
+        }
         rows.append(row)
         for c in curves:
             fp_curves_all.append({"run_id": sj["run_id"], "method": ml, "arch": arch, **c})
+
+        if not args.skip_preprocessing:
+            pm = run_preprocessing_defenses(
+                model, te_img, te_lbl, te_trig_nt, y_te_nt, dataset=ds, device=device, target_class=tgt_cls,
+                jpeg_qualities=pc.get("jpeg_qualities", [75, 50]),
+                blur_sigma=float(pc.get("gaussian_blur_sigma", 0.5)),
+                bit_depth=int(pc.get("bit_depth", 5)),
+            )
+            preproc_rows.append({"run_id": sj["run_id"], "dataset": ds, "checkpoint_kind": args.ckpt_kind, "method": ml, "arch": arch, **pm})
+
         print(
-            f"[Stage6 DEF] {sj['run_id']} | STRIP={strip_m['strip_auroc']:.3f} | NC_AI={nc_m['nc_target_anomaly_index']:.2f} "
-            f"| Spec={spec_m['spectral_auroc']:.3f} | FP50+FT_ASR={fp_m['fp_50_plus_ft_asr']:.1f}%",
+            f"[Stage6 DEF ({args.ckpt_kind})] {sj['run_id']} | STRIP={strip_m['strip_auroc']:.3f}(rev={strip_m['strip_entropy_reversed']}) "
+            f"| NC_AI={nc_m['nc_target_anomaly_index']:.2f} | Spec2={spec_m['spectral_auroc_twosided']:.3f} | FP50+FT_ASR={fp_m['fp_50_plus_ft_asr']:.1f}%",
             flush=True,
         )
 
     save_csv(rows, out_dir / "defense_summary.csv")
     save_csv(fp_curves_all, out_dir / "fine_pruning_curves.csv")
-    save_json({"dataset": ds, "results": rows}, out_dir / "defense_summary.json")
+    if not args.skip_preprocessing:
+        save_csv(preproc_rows, out_dir / "preprocessing_defenses.csv")
+    save_json({"dataset": ds, "checkpoint_kind": args.ckpt_kind, "results": rows, "preprocessing": preproc_rows}, out_dir / "defense_summary.json")
     print(f"[DONE] Stage 6 defense summary saved to {out_dir / 'defense_summary.csv'}")
 
 
 if __name__ == "__main__":
     main()
-
